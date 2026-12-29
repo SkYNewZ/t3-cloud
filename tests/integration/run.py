@@ -89,13 +89,22 @@ class Bench:
     def socket(self) -> Path:
         return self.root / "agent"
 
-    def prepare(self) -> subprocess.Popen:
-        for key in ("good", "wrong"):
+    @property
+    def crowded(self) -> Path:
+        """Like 1Password's: a space in the path, and more keys than the six sshd accepts to try."""
+        return self.root / "crowded agent"
+
+    def prepare(self) -> list[subprocess.Popen]:
+        others = [f"other{i}" for i in range(7)]
+        for key in ("good", "wrong", *others):
             subprocess.run(["ssh-keygen", "-qN", "", "-t", "ed25519", "-C", key, "-f", self.root / key], check=True)
-        agent = subprocess.Popen(["ssh-agent", "-D", "-a", self.socket], stdout=subprocess.DEVNULL)
-        wait_until(self.socket.exists, 10)
+        agents = []
+        for socket, keys in ((self.socket, ["good"]), (self.crowded, [*others, "good"])):
+            agents.append(subprocess.Popen(["ssh-agent", "-D", "-a", socket], stdout=subprocess.DEVNULL))
+            wait_until(socket.exists, 10)
+            environ = {**os.environ, "SSH_AUTH_SOCK": str(socket)}
+            subprocess.run(["ssh-add", "-q", *(self.root / key for key in keys)], env=environ, check=True)
         self.environ = {**os.environ, "SSH_AUTH_SOCK": str(self.socket)}
-        subprocess.run(["ssh-add", "-q", self.root / "good"], env=self.environ, check=True)
 
         # ssh finds ~/.ssh through the account, not $HOME: only options keep it away from the owner's files.
         options = f"-F /dev/null -o UserKnownHostsFile='{self.root}/known_hosts' -o IdentityFile=none"
@@ -106,7 +115,7 @@ class Bench:
         wrapper.chmod(0o755)
         self.environ["PATH"] = f"{binaries}:{os.environ['PATH']}"
         docker("run", "-d", "--init", "--name", self.client, "alpine:3.23", "sleep", "infinity")
-        return agent
+        return agents
 
     def reaches(self, address: str, port: int) -> bool:
         command = ["docker", "exec", self.client, "nc", "-z", "-w", "3", address, str(port)]
@@ -213,7 +222,7 @@ class Server:
             "ADMIN_USER": ADMIN,
             "RESCUE_IP": self.rescue_ip,
             "SSH_PUBLIC_KEY": (self.bench.root / f"{key}.pub").read_text().strip(),
-            "SSH_IDENTITY_AGENT": self.bench.socket,
+            "SSH_IDENTITY_AGENT": self.bench.crowded if key == "good" else self.bench.socket,
             "GIT_NAME": "Alice Example",
             "GIT_EMAIL": "alice@example.com",
             "TAILSCALE_TAG": "tag:t3",
@@ -310,6 +319,20 @@ class Server:
             f"root gets in: {root}, methods: {methods}",
         )
 
+    def slow_upgrade(self) -> None:
+        """Leaves another apt at work, with a package half configured, like the automatic upgrades."""
+        self.sh(r"""
+            mkdir -p /root/slow/DEBIAN
+            printf '%s\n' 'Package: slow' 'Version: 1' 'Architecture: all' 'Maintainer: a' 'Description: a' \
+                >/root/slow/DEBIAN/control
+            printf '#!/bin/sh\nsleep 40\n' >/root/slow/DEBIAN/postinst
+            chmod 755 /root/slow/DEBIAN/postinst
+            dpkg-deb -b /root/slow /root/slow.deb
+        """)
+        docker("exec", "-d", self.name, "apt-get", "install", "-y", "--reinstall", "/root/slow.deb")
+        if not wait_until(lambda: bool(self.sh("dpkg --audit")), 30):
+            raise RuntimeError("the slow package did not start")
+
     def publish(self) -> bool:
         self.sh(
             "docker inspect web >/dev/null 2>&1 || "
@@ -345,6 +368,7 @@ class Server:
         self.restarts()
 
     def wrong_key(self) -> None:
+        self.slow_upgrade()
         run = self.install("1-wrong-key", key="wrong")
         lock = self.sh(f"ls {SSHD} /etc/t3-firewall.nft 2>/dev/null; nft list tables | grep t3_cloud", check=False)
         self.check("Wrong key: the command fails", run.code > 0, f"code {run.code}")
@@ -358,7 +382,7 @@ class Server:
         self.check("Cut in the middle", CUT_AT in run.text and run.code < 0, f"code {run.code}, {problems(run)}")
         run = self.install("3-resumed")
         self.check("Resumed to the end", run.code == 0, f"code {run.code}, {problems(run)}")
-        if run.code not in (0, 2):  # 2: installed, but `verify` found a problem.
+        if run.code not in (0, 76):  # 76: installed, but `verify` found a problem.
             raise Stop
         self.check("A Docker port is published", self.publish())
         self.exposure("installed")
@@ -394,8 +418,17 @@ class Server:
             'nft delete rule inet t3_cloud "$chain" handle "$handle"'
         )
         self.sh(f"echo '{HAND_EDIT}' >>{SSHD}")
+        self.sh(
+            "old=$(apt-cache madison tailscale | awk 'NR == 2 { print $3 }') && "
+            'DEBIAN_FRONTEND=noninteractive apt-get install -yqq --allow-downgrades "tailscale=$old"'
+        )
+        tailscale = self.sh("dpkg-query -W tailscale")
+        self.slow_upgrade()
         run = self.install("5-repair")
         self.check("Repair: succeeds", run.code == 0, f"code {run.code}, {problems(run)}")
+        self.check(
+            "Repair: Tailscale is not upgraded under the session", self.sh("dpkg-query -W tailscale") == tailscale
+        )
         self.check("Repair: the deleted rule is back", self.sh("nft list table inet t3_cloud") == rules)
         question = next((run.text.find(line) for line in run.asked if APPLY.search(line)), -1)
         shown = run.text.find(HAND_EDIT)
@@ -436,16 +469,16 @@ def main() -> int:
     bench = Bench(root, f"t3c-tests-{os.getpid()}")
     servers = [Server(bench, distro) for distro in sys.argv[1:]]
     pool = ThreadPoolExecutor(max(len(servers), 1))
-    agent = None
+    agents = []
     passed = False
     try:
-        agent = bench.prepare()
+        agents = bench.prepare()
         list(pool.map(Server.test, servers))
         passed = report(servers)
     finally:
         bench.clean_up()
         pool.shutdown(cancel_futures=True)
-        if agent:
+        for agent in agents:
             agent.terminate()
         if passed:
             shutil.rmtree(root)

@@ -35,7 +35,7 @@ preflight → uv → `base` → `access` → admin password → Tailscale → ha
 - A run can be cut at any line. Decide on the real state, never on "the previous step did it" (`ensure` in `stages/common.py`).
 - A second run proposes no change. pyinfra lists an operation with `_if` as possible, not as sure: `install` does not ask about it, so a file edited by hand must be handled by an operation without `_if`.
 - Passwords and keys are typed on the server in masked prompts. They go through stdin or a root-only file in `/run`, never an argument, an environment variable or a log.
-- `install` exits 2 when all is installed but `verify` found a problem. In `verify`, `todo` waits for the owner and `bad` is a fault.
+- `install` exits 76 when all is installed but `verify` found a problem. In `verify`, `todo` waits for the owner and `bad` is a fault.
 - Do not call `timedatectl set-timezone`: in a privileged container it can shift the clock of the Docker host.
 - The tests recognise prompts by their text: keep `password`, `[y/N]` and `s for later`, or change the patterns in `run.py`.
 - The repository is public: no real address, e-mail, host or key. Examples use `alice`, `example.com` and the documentation ranges.

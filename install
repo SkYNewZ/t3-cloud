@@ -9,6 +9,7 @@ UV_VERSION=0.14.0
 STATE=/var/lib/t3-cloud
 RUN=/run/t3-cloud
 AUTH_KEY=/run/t3-cloud.key
+APT_PINS=/run/t3-cloud.pref
 
 remaining=()
 later() { remaining+=("$1"); }
@@ -51,8 +52,9 @@ preflight() {
 	# A server used right after its creation is still installing its own packages.
 	if have cloud-init; then timeout 600 cloud-init status --wait >/dev/null 2>&1 || true; fi
 	if [ ! -d "$STATE" ]; then
-		[ -z "$(dpkg --audit)" ] || die "Some packages are half installed. Repair with: dpkg --configure -a"
+		# In this order: apt waits for a running upgrade, whose packages look half installed to dpkg.
 		apt-get -qq check || die "apt is broken (message above). Repair with: apt-get -f install"
+		[ -z "$(dpkg --audit)" ] || die "Some packages are half installed. Repair with: dpkg --configure -a"
 	fi
 	ok "$os, $(uname -m), connection from $client"
 
@@ -75,8 +77,8 @@ bootstrap() {
 	local package missing=() arch sum tmp
 	title "Installation tools"
 	install -d -m 755 "$STATE"
-	# A run cut while apt was working leaves this to repair.
-	if [ -n "$(dpkg --audit)" ] || ! apt-get -qq check 2>/dev/null; then
+	# A run cut while apt was working leaves this to repair. apt first: it waits for the lock, dpkg does not.
+	if ! apt-get -qq check 2>/dev/null || [ -n "$(dpkg --audit)" ]; then
 		dpkg --configure -a --force-confdef --force-confold
 		apt-get -y -f install
 	fi
@@ -227,9 +229,17 @@ load_settings .env
 # apt waits for a lock held by the automatic upgrades instead of failing.
 export DEBIAN_FRONTEND=noninteractive NEEDRESTART_MODE=a APT_CONFIG=/run/t3-cloud.apt
 export PYTHONDONTWRITEBYTECODE=1 UV_PYTHON_PREFERENCE=only-system UV_PROJECT_ENVIRONMENT=$STATE/venv
-trap 'rm -rf "$RUN" "$AUTH_KEY" "$APT_CONFIG"' EXIT
+trap 'rm -rf "$RUN" "$AUTH_KEY" "$APT_CONFIG" "$APT_PINS"' EXIT
 rm -rf "$RUN" "$AUTH_KEY"
 echo 'DPkg::Lock::Timeout "600";' >"$APT_CONFIG"
+# Upgrading Tailscale would cut the session this may run in: the automatic updates do it.
+if version=$(dpkg-query -W -f='${Version}' tailscale 2>/dev/null); then
+	{
+		cat /etc/apt/preferences 2>/dev/null || true
+		printf '\nPackage: tailscale\nPin: version %s\nPin-Priority: 1001\n' "$version"
+	} >"$APT_PINS"
+	echo "Dir::Etc::preferences \"$APT_PINS\";" >>"$APT_CONFIG"
+fi
 
 preflight
 install -d -m 755 "$RUN"
@@ -254,6 +264,7 @@ for step in git_key logins skills; do
 done
 
 status=0
-bash verify || status=2
+# A code no command above returns: a step that fails must not look like a finished installation.
+bash verify || status=76
 report_remaining
 exit "$status"

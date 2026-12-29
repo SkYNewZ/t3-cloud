@@ -230,7 +230,13 @@ check_upkeep() {
 	check_timer "Package lists" apt-daily
 	check_timer "Update installation" apt-daily-upgrade
 	check_timer "Nightly reboot check" t3-reboot
-	if [ -n "$(swapon --show --noheadings)" ]; then ok "Swap on"; else broken_on_host "No swap"; fi
+	if [ -n "$(swapon --show --noheadings)" ]; then
+		ok "Swap on"
+	elif [[ $(findmnt -no FSTYPE /) =~ ^(btrfs|zfs)$ ]]; then
+		info "No swap: a swap file does not suit ${BASH_REMATCH[1]}"
+	else
+		broken_on_host "No swap"
+	fi
 	if [ "$(timedatectl show -p NTP --value)$(timedatectl show -p NTPSynchronized --value)" = yesyes ]; then
 		ok "Clock synchronised"
 	else

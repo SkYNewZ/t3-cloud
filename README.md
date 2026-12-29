@@ -17,9 +17,9 @@ cp .env.example .env   # then fill it in
 The same command resumes an interrupted run, repairs what changed, and does nothing when all is well. It shows a file
 edited by hand on the server, and asks, before it replaces it.
 
-You need a server that accepts your SSH key, or the root password given by the provider. Run the command from the
-address in `RESCUE_IP`, or through Tailscale once the server is on it: it refuses to start from anywhere else, because
-the firewall would cut you off.
+You need a server that accepts your SSH key, or the root password given by the provider (if it has expired, change it
+first with `ssh root@<address>`). Run the command from the address in `RESCUE_IP`, or through Tailscale once the server
+is on it: it refuses to start from anywhere else, because the firewall would cut you off.
 
 ## Fill in `.env`
 
