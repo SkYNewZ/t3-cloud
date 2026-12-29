@@ -1,0 +1,265 @@
+#!/usr/bin/env bash
+# Runs on the server as root, started by `t3-cloud`. Each step reads the real state, so a new run resumes and repairs.
+set -euo pipefail
+export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin LC_ALL=C.UTF-8
+cd "$(dirname "${BASH_SOURCE[0]}")"
+. lib/ui.sh
+
+UV_VERSION=0.14.0
+STATE=/var/lib/t3-cloud
+RUN=/run/t3-cloud
+AUTH_KEY=/run/t3-cloud.key
+
+remaining=()
+later() { remaining+=("$1"); }
+
+report_remaining() {
+	local action
+	title "Left to do"
+	[ "${#remaining[@]}" -gt 0 ] || ok "Nothing"
+	for action in ${remaining[@]+"${remaining[@]}"}; do todo "$action"; done
+}
+
+preflight() {
+	local os connection client octet key
+	title "Checks before any change"
+	# shellcheck disable=SC1091
+	os=$(. /etc/os-release && echo "$ID $VERSION_ID")
+	case $os in "ubuntu 24.04" | "ubuntu 26.04" | "debian 13") ;; *) die "Unsupported system: $os (Ubuntu 24.04, Ubuntu 26.04 or Debian 13 is needed)." ;; esac
+	case $(uname -m) in x86_64 | aarch64) ;; *) die "Unsupported architecture: $(uname -m)." ;; esac
+	[ -d /run/systemd/system ] || die "systemd is not running."
+	[ -f /sys/fs/cgroup/cgroup.controllers ] || die "cgroup v2 is missing."
+
+	# The lock lets only these addresses in: from anywhere else, it would cut the owner off.
+	read -ra connection <<<"${SSH_CONNECTION:-}"
+	client=${connection[0]:-}
+	client=${client#::ffff:}
+	case $client in
+	"$RESCUE_IP" | fd7a:115c:a1e0:*) ;;
+	100.*)
+		octet=${client#100.}
+		octet=${octet%%.*}
+		((octet >= 64 && octet <= 127)) || die "You come from $client, which is neither RESCUE_IP ($RESCUE_IP) nor a Tailscale address: the lock would cut you off."
+		;;
+	*) die "You come from ${client:-an unknown address}, which is neither RESCUE_IP ($RESCUE_IP) nor a Tailscale address: the lock would cut you off." ;;
+	esac
+
+	# Only before the first change: an installed server short of space must stay repairable.
+	if [ ! -d "$STATE" ]; then
+		(($(df --output=avail -BG / | tail -n 1 | tr -dc 0-9) >= 20)) || die "Less than 20 GB free on /."
+	fi
+	if have curl; then
+		curl -fsS -m 15 -o /dev/null https://github.com || die "No outgoing HTTPS access (https://github.com)."
+	else
+		timeout 15 bash -c 'exec 3<>/dev/tcp/github.com/443' 2>/dev/null || die "No outgoing access to github.com:443."
+	fi
+	# A server used right after its creation is still installing its own packages.
+	if have cloud-init; then timeout 600 cloud-init status --wait >/dev/null 2>&1 || true; fi
+	if [ ! -d "$STATE" ]; then
+		[ -z "$(dpkg --audit)" ] || die "Some packages are half installed. Repair with: dpkg --configure -a"
+		apt-get -qq check || die "apt is broken (message above). Repair with: apt-get -f install"
+	fi
+	ok "$os, $(uname -m), connection from $client"
+
+	title "State of the server (for information)"
+	lsblk -dno NAME,SIZE,MODEL 2>/dev/null | awk '$2 != "0B" {print "  Disk: " $0}' || true
+	if have smartctl; then
+		while read -r key _; do
+			info "SMART $key: $(smartctl -H "$key" 2>/dev/null | sed -n 's/.*\(result\|Status\): *//p')"
+		done < <(smartctl --scan 2>/dev/null)
+	fi
+	info "Failed units: $(systemctl --failed --plain --no-legend 2>/dev/null | awk '{printf "%s ", $1}')"
+	if grep -q '^md' /proc/mdstat 2>/dev/null; then sed 's/^/  RAID: /' /proc/mdstat; else info "Software RAID: none"; fi
+	if [ -e /dev/kvm ]; then info "KVM: available"; elif grep -qwE 'vmx|svm' /proc/cpuinfo; then info "KVM: supported by the processor, /dev/kvm missing"; else info "KVM: missing"; fi
+	info "Provider files: $(find /etc/ssh/sshd_config.d /etc/sudoers.d -type f ! -name README ! -name '*t3-cloud*' -printf '%p ' 2>/dev/null)"
+	read -r _ key _ <<<"$SSH_PUBLIC_KEY"
+	info "SSH_PUBLIC_KEY already deployed: $(grep -lsF -- "$key" /root/.ssh/authorized_keys /home/*/.ssh/authorized_keys | tr '\n' ' ' || true)"
+}
+
+bootstrap() {
+	local package missing=() arch sum tmp
+	title "Installation tools"
+	mkdir -p "$STATE"
+	# A run cut while apt was working leaves this to repair.
+	if [ -n "$(dpkg --audit)" ] || ! apt-get -qq check 2>/dev/null; then
+		dpkg --configure -a
+		apt-get -y -f install
+	fi
+	for package in python3 curl ca-certificates git; do
+		[ "$(dpkg-query -W -f='${db:Status-Status}' "$package" 2>/dev/null)" = installed ] || missing+=("$package")
+	done
+	if [ "${#missing[@]}" -gt 0 ]; then
+		# apt does not wait for the lock of the lists, which a new server holds during its first minutes.
+		for _ in {1..30}; do
+			if apt-get -qq update; then break; fi
+			sleep 10
+		done
+		apt-get -y -qq install "${missing[@]}" >/dev/null
+	fi
+	if [ "$(uv --version 2>/dev/null | cut -d' ' -f2)" != "$UV_VERSION" ]; then
+		case $(uname -m) in
+		x86_64) arch=x86_64 sum=5ef099434875a9c9178db4c6d058b829f9b0619aaf9258ee38dec848acc216b9 ;;
+		*) arch=aarch64 sum=8c02faed8eca1fba99194a9ee56c4795ff78d894bb28559cc2898257d7a88fef ;;
+		esac
+		tmp=$(mktemp -d)
+		curl -fsSL --retry 3 -o "$tmp/uv.tar.gz" "https://github.com/astral-sh/uv/releases/download/$UV_VERSION/uv-$arch-unknown-linux-gnu.tar.gz"
+		if ! sha256sum --quiet -c <<<"$sum  $tmp/uv.tar.gz"; then
+			rm -rf "$tmp"
+			die "The checksum of uv $UV_VERSION does not match: it was not installed."
+		fi
+		tar -xzf "$tmp/uv.tar.gz" -C "$tmp" --strip-components=1
+		install -m 755 "$tmp/uv" /usr/local/bin/uv
+		rm -rf "$tmp"
+	fi
+	uv sync --quiet --locked --no-dev
+	ok "uv $UV_VERSION and pyinfra are ready"
+}
+
+# pyinfra asks even when nothing changes, and "no" still exits 0. So: its plan first (the diffs go to the
+# terminal), our own question only when an operation is sure to change something, then a run with -y.
+stage() {
+	local pyinfra=(uv run --no-dev pyinfra @local "stages/$1.py") plan changes answer
+	title "Stage $1"
+	if [ -e "$STATE/installed" ]; then
+		plan=$("${pyinfra[@]}" --dry --diff --json) || die "Stage $1 could not be prepared (message above)."
+		changes=$(python3 -c 'import json, sys
+for op in json.load(sys.stdin)["plan"]:
+    if op["hosts_with_change"]: print("  -", op["name"])' <<<"$plan")
+		if [ -n "$changes" ]; then
+			printf '\n  Planned changes:\n%s\n' "$changes"
+			read -rp "  Apply them? [y/N] " answer || true
+			case $answer in y | Y | yes) ;; *)
+				later "Stage $1: changes not applied. Run ./t3-cloud again to review them."
+				return 0
+				;;
+			esac
+		fi
+	fi
+	"${pyinfra[@]}" -y || die "Stage $1 failed (message above)."
+}
+
+admin_password() {
+	local first second
+	[ "$(passwd -S "$ADMIN_USER" | cut -d' ' -f2)" != P ] || return 0
+	title "Password of $ADMIN_USER (asked by sudo)"
+	while :; do
+		IFS= read -rsp "  Password: " first || die "No password typed."
+		echo
+		IFS= read -rsp "  Same password again: " second || die "No password typed."
+		echo
+		if [ -z "$first" ]; then
+			bad "It cannot be empty."
+		elif [ "$first" != "$second" ]; then
+			bad "The two passwords differ."
+		elif printf '%s:%s\n' "$ADMIN_USER" "$first" | chpasswd; then
+			ok "Password saved"
+			return 0
+		fi
+	done
+}
+
+tailscale_state() {
+	tailscale status --json 2>/dev/null | python3 -c 'import json, sys
+status = json.load(sys.stdin)
+print(status["BackendState"], *((status.get("Self") or {}).get("Tags") or []))' 2>/dev/null || true
+}
+
+tailscale_login() {
+	local state key
+	title "Tailscale"
+	# Just after a boot, tailscaled needs a few seconds to know its state.
+	for _ in {1..10}; do
+		state=$(tailscale_state)
+		case $state in "" | NoState* | Starting*) sleep 1 ;; *) break ;; esac
+	done
+	if [[ "$state " == Running*" $TAILSCALE_TAG "* ]]; then
+		if ! tailscale debug prefs | python3 -c 'import json, sys
+prefs = json.load(sys.stdin)
+sys.exit(not (prefs["RunSSH"] and prefs["Hostname"] == sys.argv[1]))' "$SERVER_NAME"; then
+			tailscale set --ssh --hostname="$SERVER_NAME"
+		fi
+		ok "Connected, $TAILSCALE_TAG"
+		return 0
+	fi
+	info "Create a key: https://console.tailscale.com/admin/settings/keys"
+	info "Options: one-off, not ephemeral, pre-approved, tag $TAILSCALE_TAG"
+	while :; do
+		IFS= read -rsp "  Key (empty for later): " key || key=''
+		echo
+		if [ -z "$key" ]; then
+			later "Tailscale: run ./t3-cloud again with an auth key."
+			return 0
+		fi
+		(umask 077 && printf '%s' "$key" >"$AUTH_KEY")
+		if tailscale up --ssh --advertise-tags="$TAILSCALE_TAG" --hostname="$SERVER_NAME" --auth-key="file:$AUTH_KEY" --timeout=60s; then
+			rm -f "$AUTH_KEY"
+			ok "Connected, $TAILSCALE_TAG"
+			return 0
+		fi
+		rm -f "$AUTH_KEY"
+		bad "Tailscale refused (message above)."
+	done
+}
+
+# The Mac opens a new connection while this one stays open. $1: how to recover.
+handshake() {
+	local nonce got verdict details
+	title "New connection from the Mac"
+	nonce=$(od -An -N8 -tx1 /dev/urandom | tr -d ' \n')
+	install -m 600 -o "${SUDO_USER:-root}" /dev/null "$RUN/result"
+	printf '%s\n' "$nonce" >"$RUN/check"
+	for _ in {1..120}; do
+		got='' verdict='' details=''
+		read -r got verdict details <"$RUN/result" || true
+		[ "$got" != "$nonce" ] || break
+		sleep 1
+	done
+	rm -f "$RUN/check"
+	[ "$got" = "$nonce" ] || die "The Mac did not answer within 120 s. $1"
+	[ "$verdict" = ok ] || die "Failed: $details. $1"
+	ok "$details"
+}
+
+[ "$(id -u)" = 0 ] || die "install must run as root: start ./t3-cloud from your Mac."
+# -o: a daemon started by a step must not inherit the lock and keep it.
+if [ -z "${T3_CLOUD_LOCKED:-}" ]; then
+	status=0
+	T3_CLOUD_LOCKED=1 flock -n -o -E 75 /run/t3-cloud.lock bash "$PWD/install" || status=$?
+	[ "$status" != 75 ] || die "An installation is already running on this server. If it is stuck: sudo pkill -f .t3-cloud/install"
+	exit "$status"
+fi
+
+load_settings .env
+# apt waits for a lock held by the automatic upgrades instead of failing.
+export DEBIAN_FRONTEND=noninteractive NEEDRESTART_MODE=a APT_CONFIG=/run/t3-cloud.apt
+export PYTHONDONTWRITEBYTECODE=1 UV_PYTHON_PREFERENCE=only-system UV_PROJECT_ENVIRONMENT=$STATE/venv
+trap 'rm -rf "$RUN" "$AUTH_KEY" "$APT_CONFIG"' EXIT
+rm -rf "$RUN" "$AUTH_KEY"
+echo 'DPkg::Lock::Timeout "600";' >"$APT_CONFIG"
+
+preflight
+install -d -m 755 "$RUN"
+bootstrap
+stage base
+stage access
+admin_password
+tailscale_login
+
+handshake "Nothing new was locked. Check SSH_PUBLIC_KEY in .env and that your SSH agent holds its key, then run ./t3-cloud again."
+stage lock
+handshake "The lock is loaded. Check RESCUE_IP in .env, then run ./t3-cloud again. If you cannot get in any more: on a first installation, reboot the server from the provider's panel, which drops the firewall; later, use Tailscale or the provider's console and run: sudo nft delete table inet t3_cloud"
+systemctl is-enabled -q t3-firewall 2>/dev/null || systemctl enable -q t3-firewall
+
+stage tools
+stage user
+touch "$STATE/installed"
+
+. lib/accounts.sh
+for step in git_key logins skills; do
+	"$step" || later "Step $step did not finish: run ./t3-cloud again."
+done
+
+status=0
+bash verify || status=2
+report_remaining
+exit "$status"

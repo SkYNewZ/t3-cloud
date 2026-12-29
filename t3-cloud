@@ -1,0 +1,135 @@
+#!/usr/bin/env bash
+# Runs on the Mac: finds the server, uploads this repository, runs `install` there, and proves the access still works.
+set -euo pipefail
+cd "$(dirname "${BASH_SOURCE[0]}")"
+. lib/ui.sh
+
+[ $# -eq 0 ] || die "Usage: ./t3-cloud (no argument, the settings are in .env)"
+env_file=${T3_CLOUD_ENV:-.env}
+case $env_file in */*) ;; *) env_file=./$env_file ;; esac
+load_settings "$env_file"
+port=${SSH_PORT:-22}
+# shellcheck disable=SC2153 # set by load_settings
+tailnet_name=$SERVER_NAME.$TAILNET
+
+# Not $TMPDIR: a socket path is limited to 104 characters on macOS.
+tmp=$(mktemp -d /tmp/t3-cloud.XXXXXX)
+target='' poller=''
+# shellcheck disable=SC2329 # called by the trap
+cleanup() {
+	[ -z "$poller" ] || kill "$poller" 2>/dev/null || true
+	[ -z "$target" ] || ssh "${shared[@]}" -O exit "$target" 2>/dev/null || true
+	rm -rf "$tmp"
+}
+trap cleanup EXIT
+
+ssh_options=(-o StrictHostKeyChecking=accept-new -o ConnectTimeout=8 -o ServerAliveInterval=15)
+[ -z "${SSH_IDENTITY_AGENT:-}" ] || ssh_options+=(-o "IdentityAgent=$SSH_IDENTITY_AGENT")
+
+port_of() { case $1 in *@"$SERVER_ADDRESS") echo "$port" ;; *) echo 22 ;; esac; }
+# Runs ssh through the open connection. ProxyCommand: once that one is gone, ssh fails instead of opening another.
+shared=(-o ControlPath="$tmp/ssh" -o ProxyCommand=false)
+# shellcheck disable=SC2029 # callers quote what the server must expand
+remote() { ssh "${shared[@]}" "$target" "$@"; }
+
+# Opens the shared connection to $1. The link of a Tailscale SSH check must show while ssh waits for it.
+open_master() {
+	target=$1
+	shift
+	: >"$tmp/log"
+	ssh "${ssh_options[@]}" -p "$(port_of "$target")" -o ControlMaster=yes -o ControlPath="$tmp/ssh" -o ControlPersist=yes \
+		"$@" -fN "$target" 2>&1 | tee "$tmp/log" | grep --line-buffered 'login.tailscale.com' || true
+	if grep -q 'HOST IDENTIFICATION HAS CHANGED' "$tmp/log"; then
+		cat "$tmp/log" >&2
+		local known=${target#*@}
+		[ "$(port_of "$target")" = 22 ] || known="[$known]:$port"
+		die "The host key changed. If you have just reinstalled this server: ssh-keygen -R '$known', then run ./t3-cloud again."
+	fi
+	ssh "${shared[@]}" -O check "$target" 2>/dev/null || return 1
+	# An admin account left without a password by an interrupted run cannot use sudo. A cloud image's root only prints a message.
+	# shellcheck disable=SC2016 # expanded on the server
+	if [ "$(remote '[ "$(id -u)" = 0 ] || sudo -n true || passwd -S | grep -q "^[^ ]* P" && echo usable' 2>/dev/null </dev/null)" = usable ]; then
+		return 0
+	fi
+	echo "connected, but this account cannot become root" >"$tmp/log"
+	ssh "${shared[@]}" -O exit "$target" 2>/dev/null || true
+	target=''
+	return 1
+}
+
+connect() {
+	local candidate root_asks_password=''
+	for candidate in "$ADMIN_USER@$tailnet_name" "$ADMIN_USER@$SERVER_ADDRESS" {root,ubuntu,debian}@"$SERVER_ADDRESS"; do
+		if open_master "$candidate" -o BatchMode=yes; then return 0; fi
+		info "$candidate: $(grep -v '^$' "$tmp/log" | tail -n 1 | tr -d '\r' || true)"
+		case $candidate in root@*) if grep -q 'Permission denied.*password' "$tmp/log"; then root_asks_password=1; fi ;; esac
+	done
+	[ -n "$root_asks_password" ] || return 1
+	info "No key accepted: ssh asks for the root password given by the provider."
+	open_master "root@$SERVER_ADDRESS" -o PreferredAuthentications=password,keyboard-interactive
+}
+
+# macOS has no `timeout`.
+within() { perl -e 'alarm shift; exec @ARGV' "$@"; }
+
+# Proves that a new connection works, without the shared one. A Tailscale SSH check would wait for ever.
+fresh_connection() {
+	within 20 ssh "${ssh_options[@]}" -p "$(port_of "$1")" -o ControlMaster=no -o ControlPath=none \
+		-o BatchMode=yes -o PreferredAuthentications=publickey "$1" true </dev/null 2>&1
+}
+
+# Answers each nonce that `install` writes: "<nonce> ok <details>" or "<nonce> fail <reason>".
+answer_checks() {
+	local nonce last='' reason verdict public by_name
+	while read -r nonce; do
+		if [ -z "$nonce" ] || [ "$nonce" = "$last" ]; then continue; fi
+		last=$nonce verdict=fail public=refused by_name='no answer'
+		if reason=$(fresh_connection "$ADMIN_USER@$SERVER_ADDRESS"); then verdict=ok public=ok; fi
+		if fresh_connection "$ADMIN_USER@$tailnet_name" >/dev/null; then
+			by_name=ok
+			# Away from RESCUE_IP the public port is closed on purpose: the way in to prove is the one in use.
+			case $target in *@"$tailnet_name") verdict=ok ;; esac
+		fi
+		reason=$(printf '%s' "$reason" | tail -n 1 | tr -d '\r')
+		printf '%s %s public address: %s%s, Tailscale: %s\n' "$nonce" "$verdict" "$public" "${reason:+ ($reason)}" "$by_name" |
+			remote 'cat >/run/t3-cloud/result' || true
+	done
+}
+
+title "Connecting to $SERVER_NAME"
+connect || die "No connection to $SERVER_ADDRESS works. Check the address, your SSH key and RESCUE_IP in $env_file."
+ok "Connected: $target"
+
+COPYFILE_DISABLE=1 git ls-files -z | COPYFILE_DISABLE=1 tar --no-xattrs --null -T - -czf - |
+	remote 'umask 077 && rm -rf ~/.t3-cloud && mkdir ~/.t3-cloud && tar -xzmf - -C ~/.t3-cloud'
+remote 'umask 077 && cat >~/.t3-cloud/.env' <"$env_file"
+
+# The empty lines end the remote loop when the connection is gone: its write fails.
+remote 'while cat /run/t3-cloud/check 2>/dev/null || echo; do sleep 1; done' </dev/null 2>/dev/null | answer_checks >/dev/null 2>&1 &
+poller=$!
+# Otherwise bash reports its end in the middle of the output.
+disown "$poller"
+
+status=0
+# shellcheck disable=SC2016 # expanded on the server; sudo drops SSH_CONNECTION, which install needs
+ssh -t "${shared[@]}" "$target" \
+	'[ "$(id -u)" = 0 ] && exec bash ~/.t3-cloud/install; exec sudo env SSH_CONNECTION="$SSH_CONNECTION" bash ~/.t3-cloud/install' || status=$?
+# 2: installed, but `verify` found a problem.
+case $status in 0 | 2) ;; *) die "Installation stopped (code $status). The same command resumes it: ./t3-cloud" ;; esac
+
+title "Checks from this Mac"
+for probed in "$port" 80 443 2375 3000 3773 8080; do
+	(if within 3 nc -z "$SERVER_ADDRESS" "$probed"; then touch "$tmp/open-$probed"; fi) >/dev/null 2>&1 &
+done
+wait
+if [ -e "$tmp/open-$port" ]; then ok "Port $port is open from here"; else todo "Port $port is closed from here: normal only when you are not behind RESCUE_IP"; fi
+for probed in 80 443 2375 3000 3773 8080; do
+	if [ -e "$tmp/open-$probed" ]; then
+		bad "Port $probed is open on $SERVER_ADDRESS"
+		status=2
+	else
+		ok "Port $probed is closed"
+	fi
+done
+todo "To test from a phone on 4G: port $port of $SERVER_ADDRESS must not answer"
+exit "$status"
