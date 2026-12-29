@@ -95,6 +95,8 @@ if not CONTAINER:
         state="swapon --show --noheadings | grep -q . || findmnt -no FSTYPE / | grep -qE '^(btrfs|zfs)$'",
         commands=[
             "gb=$(awk '/^MemTotal/ { g = int($2/2097152 + 0.5); print (g < 4 ? 4 : (g > 16 ? 16 : g)) }' /proc/meminfo)"
+            # A quarter of the free space at most: Docker and the agents need the rest.
+            " && max=$(($(df --output=avail -BG / | tail -n 1 | tr -dc 0-9) / 4)) && gb=$((gb < max ? gb : max))"
             " && rm -f /swapfile && fallocate -l ${gb}G /swapfile && chmod 600 /swapfile && mkswap /swapfile",
             "grep -q '^/swapfile ' /etc/fstab || echo '/swapfile none swap sw 0 0' >>/etc/fstab",
             "swapon /swapfile",
