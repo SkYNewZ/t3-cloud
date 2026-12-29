@@ -1,0 +1,6 @@
+[Unit]
+Description=Reboot when an update requires it and no agent is working
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/t3-reboot

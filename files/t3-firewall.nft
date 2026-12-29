@@ -1,0 +1,14 @@
+# Managed by t3-cloud. One transaction: the old table stays until the new one is accepted.
+table inet t3_cloud
+delete table inet t3_cloud
+table inet t3_cloud {
+	chain inbound {
+		# Before Docker's DNAT, so that a published port is refused too.
+		type filter hook prerouting priority mangle; policy drop;
+		iifname { "lo", "tailscale0", "docker0", "br-*" } accept
+		ct state established,related accept
+		meta l4proto { icmp, ipv6-icmp } accept
+		udp dport { 68, 546 } accept
+		ip saddr {{ rescue_ip }} tcp dport 22 accept
+	}
+}
