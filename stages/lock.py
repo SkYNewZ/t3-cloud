@@ -15,7 +15,8 @@ if not is_true(f"passwd -S {ADMIN} | grep -q '^{ADMIN} P '"):
 
 # What the running sshd has read: a cut run loses `did_change`, and the clock of a new server can step back.
 LOADED = "/var/lib/t3-cloud/sshd-loaded"
-SAME = f'[ "$(cat {LOADED})" = "$(cat /etc/ssh/sshd_config /etc/ssh/sshd_config.d/* | sha256sum)" ]'
+SUM = "cat /etc/ssh/sshd_config /etc/ssh/sshd_config.d/* | sha256sum"
+SAME = f'[ "$(cat {LOADED})" = "$({SUM})" ]'
 # Forgotten before the repair: a file edited by hand, then restored, would look like the one already loaded.
 ensure(
     name="sshd: files changed since the last reload", state=f"{SAME} || ! test -e {LOADED}", commands=[f"rm {LOADED}"]
@@ -59,10 +60,7 @@ done
 ensure(
     name="sshd: reload",
     state=SAME,
-    commands=[
-        "sshd -t && systemctl reload-or-try-restart ssh && "
-        f"cat /etc/ssh/sshd_config /etc/ssh/sshd_config.d/* | sha256sum >{LOADED}"
-    ],
+    commands=[f"sshd -t && systemctl reload-or-try-restart ssh && {SUM} >{LOADED}"],
 )
 
 files.template(

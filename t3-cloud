@@ -100,7 +100,7 @@ title "Connecting to $SERVER_NAME"
 connect || die "No connection to $SERVER_ADDRESS works. Check the address, your SSH key and RESCUE_IP in $env_file."
 ok "Connected: $target"
 
-COPYFILE_DISABLE=1 git ls-files -z | COPYFILE_DISABLE=1 tar --no-xattrs --null -T - -czf - |
+git ls-files -z | COPYFILE_DISABLE=1 tar --no-xattrs --null -T - -czf - |
 	remote 'umask 077 && rm -rf ~/.t3-cloud && mkdir ~/.t3-cloud && tar -xzmf - -C ~/.t3-cloud'
 remote 'umask 077 && cat >~/.t3-cloud/.env' <"$env_file"
 
@@ -118,12 +118,13 @@ ssh -t "${shared[@]}" "$target" \
 case $status in 0 | 2) ;; *) die "Installation stopped (code $status). The same command resumes it: ./t3-cloud" ;; esac
 
 title "Checks from this Mac"
-for probed in "$port" 80 443 2375 3000 3773 8080; do
+closed_ports=(80 443 2375 3000 3773 8080)
+for probed in "$port" "${closed_ports[@]}"; do
 	(if within 3 nc -z "$SERVER_ADDRESS" "$probed"; then touch "$tmp/open-$probed"; fi) >/dev/null 2>&1 &
 done
 wait
 if [ -e "$tmp/open-$port" ]; then ok "Port $port is open from here"; else todo "Port $port is closed from here: normal only when you are not behind RESCUE_IP"; fi
-for probed in 80 443 2375 3000 3773 8080; do
+for probed in "${closed_ports[@]}"; do
 	if [ -e "$tmp/open-$probed" ]; then
 		bad "Port $probed is open on $SERVER_ADDRESS"
 		status=2

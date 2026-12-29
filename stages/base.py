@@ -1,21 +1,14 @@
 import os
 from io import StringIO
 
+from pyinfra.facts.apt import noninteractive_apt
 from pyinfra.operations import apt, files, server, systemd
 
 from stages.common import FILES, ensure, is_true
 
 NAME = os.environ["SERVER_NAME"]
 CONTAINER = is_true("systemd-detect-virt --container")
-APT = "DEBIAN_FRONTEND=noninteractive apt-get -y -o DPkg::Lock::Timeout=600 -o Dpkg::Options::=--force-confdef -o Dpkg::Options::=--force-confold"  # noqa: E501
 
-
-ensure(
-    name="Finish an interrupted package installation",
-    state='test -z "$(dpkg --audit)" && ! ls /var/lib/dpkg/updates | grep -q .',
-    commands=["DEBIAN_FRONTEND=noninteractive dpkg --configure -a --force-confdef --force-confold"],
-)
-files.directory(name="State directory", path="/var/lib/t3-cloud", mode="755")
 files.put(
     name="Automatic updates",
     src=str(FILES / "apt.conf"),
@@ -27,7 +20,7 @@ apt.update(name="Package lists", cache_time=2 * 86400, _retries=30, _retry_delay
 ensure(
     name="System updates",
     state="! apt-get -s dist-upgrade | grep -q ^Inst",
-    commands=[f"{APT} dist-upgrade"],
+    commands=[noninteractive_apt("dist-upgrade")],
 )
 apt.packages(
     name="Base packages",
@@ -62,7 +55,6 @@ apt.packages(
         "dbus-user-session",
         "systemd-timesyncd",
     ],
-    wait_for_lock=600,
 )
 files.link(name="fd command", path="/usr/local/bin/fd", target="/usr/bin/fdfind")
 

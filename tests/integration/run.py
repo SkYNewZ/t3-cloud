@@ -101,10 +101,9 @@ class Bench:
         options = f"-F /dev/null -o UserKnownHostsFile='{self.root}/known_hosts' -o IdentityFile=none"
         binaries = self.root / "bin"
         binaries.mkdir()
-        for name, extra in (("ssh", ""), ("scp", f"-S '{binaries}/ssh'")):
-            wrapper = binaries / name
-            wrapper.write_text(f'#!/bin/sh\nexec {shutil.which(name)} {extra} {options} "$@"\n')
-            wrapper.chmod(0o755)
+        wrapper = binaries / "ssh"
+        wrapper.write_text(f'#!/bin/sh\nexec {shutil.which("ssh")} {options} "$@"\n')
+        wrapper.chmod(0o755)
         self.environ["PATH"] = f"{binaries}:{os.environ['PATH']}"
         docker("run", "-d", "--init", "--name", self.client, "alpine:3.23", "sleep", "infinity")
         return agent
@@ -115,12 +114,11 @@ class Bench:
 
     def clean_up(self) -> None:
         self.closed = True
-        for kind, remove in (("container", ("rm", "-fv")), ("network", ("network", "rm")), ("image", ("rmi", "-f"))):
-            listing = {
-                "container": ("ps", "-aq", "--filter", f"name=^{self.prefix}"),
-                "network": ("network", "ls", "-q", "--filter", f"name=^{self.prefix}"),
-                "image": ("images", "-q", f"{self.prefix}"),
-            }[kind]
+        for listing, remove in (
+            (("ps", "-aq", "--filter", f"name=^{self.prefix}"), ("rm", "-fv")),
+            (("network", "ls", "-q", "--filter", f"name=^{self.prefix}"), ("network", "rm")),
+            (("images", "-q", self.prefix), ("rmi", "-f")),
+        ):
             found = docker(*listing, check=False).split()
             if found:
                 docker(*remove, *dict.fromkeys(found), check=False)
@@ -144,8 +142,9 @@ class Server:
     def __init__(self, bench: Bench, distro: str) -> None:
         self.bench = bench
         self.distro = distro
-        self.name = f"{bench.prefix}-{distro.replace(':', '-')}"
-        self.dir = bench.root / distro.replace(":", "-")
+        self.slug = distro.replace(":", "-")
+        self.name = f"{bench.prefix}-{self.slug}"
+        self.dir = bench.root / self.slug
         self.password = secrets.token_hex(12)
         self.results: dict[str, tuple[bool, str]] = {}
         self.rescue_ip = self.ip = self.ip6 = ""
@@ -183,7 +182,7 @@ class Server:
 
     def start(self) -> None:
         self.dir.mkdir()
-        image = f"{self.bench.prefix}:{self.distro.replace(':', '-')}"
+        image = f"{self.bench.prefix}:{self.slug}"
         docker("build", "-q", "--build-arg", f"BASE={self.distro}", "-t", image, str(HERE), timeout=600)
         docker("network", "create", "--ipv6", self.name)
         docker("network", "connect", self.name, self.bench.client)
@@ -304,11 +303,11 @@ class Server:
         reached = [f"{a} {p}" for a, p in ports if self.bench.reaches(a, p)]
         self.check(f"Internet refused on 22 and 8080, IPv4 and IPv6 ({moment})", not reached, f"open: {reached}")
         self.check(f"RESCUE_IP gets in as {ADMIN} ({moment})", self.logs_in(ADMIN), "refused")
-        methods = self.methods()
+        methods, root = self.methods(), self.logs_in("root")
         self.check(
             f"root and passwords refused ({moment})",
-            not self.logs_in("root") and methods == "publickey",
-            f"root gets in: {self.logs_in('root')}, methods: {methods}",
+            not root and methods == "publickey",
+            f"root gets in: {root}, methods: {methods}",
         )
 
     def publish(self) -> bool:
@@ -332,7 +331,7 @@ class Server:
         watcher.stdin.write(f"{self.password}\n{DECOY}\n")
         watcher.stdin.close()
         watcher.stdout.readline()
-        docker("exec", self.name, "bash", "-c", f"sleep 2; : {DECOY}")
+        self.sh(f"sleep 2; : {DECOY}")
 
         self.wrong_key()
         self.resume()

@@ -51,7 +51,7 @@ daemon = files.put(name="Docker settings", src=str(FILES / "docker-daemon.json")
 # On the packages rather than on the repository files: a run cut between the two still refreshes the index.
 if not is_true(f"dpkg -s {' '.join(PACKAGES)}"):
     apt.update(name="Package index with the new repositories", _retries=30, _retry_delay=10)
-apt.packages(name="Docker, GitHub CLI and mise", packages=PACKAGES, wait_for_lock=600)
+apt.packages(name="Docker, GitHub CLI and mise", packages=PACKAGES)
 systemd.service(name="Docker service", service="docker.service", running=True, enabled=True)
 
 loaded = "docker info --format '{{.LiveRestoreEnabled}} {{.LoggingDriver}}' | grep -qx 'true local'"
@@ -64,7 +64,6 @@ apt.packages(
     name="Libraries skills-manager-cli links to",
     packages=["libwebkit2gtk-4.1-0"],
     no_recommends=True,
-    wait_for_lock=600,
 )
 files.download(
     name="skills-manager-cli",

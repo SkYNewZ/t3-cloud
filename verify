@@ -17,6 +17,8 @@ failed=0
 home=$(getent passwd "$ADMIN_USER" | cut -d: -f6)
 [ -n "$home" ] || die "The account $ADMIN_USER does not exist."
 library=$home/.skills-manager
+# The bare environment that `ssh host command`, a hook or a service gets.
+bare_env=(runuser -u "$ADMIN_USER" -- env -i HOME="$home" PATH=/usr/local/bin:/usr/bin:/bin)
 container=$(systemd-detect-virt --container)
 
 broken() {
@@ -28,10 +30,7 @@ broken_on_host() {
 	if [ "$container" = none ]; then broken "$1"; else info "$1 (normal in a container)"; fi
 }
 
-# As the admin, with the bare environment that `ssh host command`, a hook or a service gets.
-bare() {
-	timeout 30 runuser -u "$ADMIN_USER" -- env -i HOME="$home" PATH=/usr/local/bin:/usr/bin:/bin sh -c "$1" </dev/null
-}
+bare() { timeout 30 "${bare_env[@]}" sh -c "$1" </dev/null; }
 
 # Runs a command that writes in the folders $1 even when it only reads: an overlay throws these writes away.
 discard() {
@@ -325,8 +324,7 @@ check_git() {
 }
 
 skills_manager() {
-	discard "$library" timeout 60 runuser -u "$ADMIN_USER" -- env -i HOME="$home" PATH=/usr/local/bin:/usr/bin:/bin \
-		skills-manager-cli --json "$@" 2>&1
+	discard "$library" timeout 60 "${bare_env[@]}" skills-manager-cli --json "$@" 2>&1
 }
 
 check_agents() {

@@ -17,11 +17,11 @@ report_remaining() {
 	local action
 	title "Left to do"
 	[ "${#remaining[@]}" -gt 0 ] || ok "Nothing"
-	for action in ${remaining[@]+"${remaining[@]}"}; do todo "$action"; done
+	for action in "${remaining[@]}"; do todo "$action"; done
 }
 
 preflight() {
-	local os connection client octet key
+	local os connection client key
 	title "Checks before any change"
 	# shellcheck disable=SC1091
 	os=$(. /etc/os-release && echo "$ID $VERSION_ID")
@@ -35,12 +35,7 @@ preflight() {
 	client=${connection[0]:-}
 	client=${client#::ffff:}
 	case $client in
-	"$RESCUE_IP" | fd7a:115c:a1e0:*) ;;
-	100.*)
-		octet=${client#100.}
-		octet=${octet%%.*}
-		((octet >= 64 && octet <= 127)) || die "You come from $client, which is neither RESCUE_IP ($RESCUE_IP) nor a Tailscale address: the lock would cut you off."
-		;;
+	"$RESCUE_IP" | fd7a:115c:a1e0:* | 100.6[4-9].* | 100.[7-9][0-9].* | 100.1[01][0-9].* | 100.12[0-7].*) ;;
 	*) die "You come from ${client:-an unknown address}, which is neither RESCUE_IP ($RESCUE_IP) nor a Tailscale address: the lock would cut you off." ;;
 	esac
 
@@ -79,10 +74,10 @@ preflight() {
 bootstrap() {
 	local package missing=() arch sum tmp
 	title "Installation tools"
-	mkdir -p "$STATE"
+	install -d -m 755 "$STATE"
 	# A run cut while apt was working leaves this to repair.
 	if [ -n "$(dpkg --audit)" ] || ! apt-get -qq check 2>/dev/null; then
-		dpkg --configure -a
+		dpkg --configure -a --force-confdef --force-confold
 		apt-get -y -f install
 	fi
 	for package in python3 curl ca-certificates git; do
@@ -97,9 +92,10 @@ bootstrap() {
 		apt-get -y -qq install "${missing[@]}" >/dev/null
 	fi
 	if [ "$(uv --version 2>/dev/null | cut -d' ' -f2)" != "$UV_VERSION" ]; then
-		case $(uname -m) in
-		x86_64) arch=x86_64 sum=5ef099434875a9c9178db4c6d058b829f9b0619aaf9258ee38dec848acc216b9 ;;
-		*) arch=aarch64 sum=8c02faed8eca1fba99194a9ee56c4795ff78d894bb28559cc2898257d7a88fef ;;
+		arch=$(uname -m)
+		case $arch in
+		x86_64) sum=5ef099434875a9c9178db4c6d058b829f9b0619aaf9258ee38dec848acc216b9 ;;
+		*) sum=8c02faed8eca1fba99194a9ee56c4795ff78d894bb28559cc2898257d7a88fef ;;
 		esac
 		tmp=$(mktemp -d)
 		curl -fsSL --retry 3 -o "$tmp/uv.tar.gz" "https://github.com/astral-sh/uv/releases/download/$UV_VERSION/uv-$arch-unknown-linux-gnu.tar.gz"
@@ -159,9 +155,7 @@ admin_password() {
 }
 
 tailscale_state() {
-	tailscale status --json 2>/dev/null | python3 -c 'import json, sys
-status = json.load(sys.stdin)
-print(status["BackendState"], *((status.get("Self") or {}).get("Tags") or []))' 2>/dev/null || true
+	tailscale status --json 2>/dev/null | jq -r '[.BackendState, .Self.Tags[]?] | join(" ")' 2>/dev/null || true
 }
 
 tailscale_login() {
@@ -173,9 +167,7 @@ tailscale_login() {
 		case $state in "" | NoState* | Starting*) sleep 1 ;; *) break ;; esac
 	done
 	if [[ "$state " == Running*" $TAILSCALE_TAG "* ]]; then
-		if ! tailscale debug prefs | python3 -c 'import json, sys
-prefs = json.load(sys.stdin)
-sys.exit(not (prefs["RunSSH"] and prefs["Hostname"] == sys.argv[1]))' "$SERVER_NAME"; then
+		if ! tailscale debug prefs | jq -e --arg name "$SERVER_NAME" '.RunSSH and .Hostname == $name' >/dev/null; then
 			tailscale set --ssh --hostname="$SERVER_NAME"
 		fi
 		ok "Connected, $TAILSCALE_TAG"
@@ -207,7 +199,7 @@ sys.exit(not (prefs["RunSSH"] and prefs["Hostname"] == sys.argv[1]))' "$SERVER_N
 handshake() {
 	local nonce got verdict details
 	title "New connection from the Mac"
-	nonce=$(od -An -N8 -tx1 /dev/urandom | tr -d ' \n')
+	nonce=$(</proc/sys/kernel/random/uuid)
 	install -m 600 -o "${SUDO_USER:-root}" /dev/null "$RUN/result"
 	printf '%s\n' "$nonce" >"$RUN/check"
 	for _ in {1..120}; do

@@ -36,5 +36,5 @@ apt.sources_file(
 )
 if not is_true("test -x /usr/sbin/tailscaled"):
     apt.update(name="Package lists with Tailscale", _retries=30, _retry_delay=10)
-apt.packages(name="Tailscale", packages=["tailscale"], wait_for_lock=600)
+apt.packages(name="Tailscale", packages=["tailscale"])
 systemd.service(name="Tailscale service", service="tailscaled", running=True, enabled=True)
