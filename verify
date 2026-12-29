@@ -1,0 +1,457 @@
+#!/usr/bin/env bash
+# Reads the real state of the server and changes nothing. Exit 1 when something is broken.
+# --commit-test adds the active tests: a signed commit, and a published container port attacked from outside.
+set -uo pipefail
+export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin LC_ALL=C.UTF-8
+
+root=$(cd "$(dirname "$0")" && pwd)
+# shellcheck source=lib/ui.sh
+. "$root/lib/ui.sh"
+case "$*" in '' | --commit-test) ;; *) die "Usage: verify [--commit-test]" ;; esac
+[ "$(id -u)" = 0 ] || die "Run this command with sudo."
+load_settings "$root/.env"
+# The admin account cannot always read the folder this was started from.
+cd /
+
+failed=0
+home=$(getent passwd "$ADMIN_USER" | cut -d: -f6)
+[ -n "$home" ] || die "The account $ADMIN_USER does not exist."
+library=$home/.skills-manager
+container=$(systemd-detect-virt --container)
+
+broken() {
+	bad "$1"
+	failed=1
+}
+# For what a container cannot have.
+broken_on_host() {
+	if [ "$container" = none ]; then broken "$1"; else info "$1 (normal in a container)"; fi
+}
+
+# As the admin, with the bare environment that `ssh host command`, a hook or a service gets.
+bare() {
+	timeout 30 runuser -u "$ADMIN_USER" -- env -i HOME="$home" PATH=/usr/local/bin:/usr/bin:/bin sh -c "$1" </dev/null
+}
+
+# Runs a command that writes in the folders $1 even when it only reads: an overlay throws these writes away.
+discard() {
+	# shellcheck disable=SC2016
+	unshare -m bash -c '
+		mount -t tmpfs tmpfs /mnt || exit
+		for dir in $1; do
+			layer=/mnt$dir
+			mkdir -p "$layer/up" "$layer/work"
+			chown --reference="$dir" "$layer/up" && chmod --reference="$dir" "$layer/up"
+			mount -t overlay overlay -o "lowerdir=$dir,upperdir=$layer/up,workdir=$layer/work" "$dir" || exit
+		done
+		shift
+		exec "$@"' discard "$@" </dev/null
+}
+
+check_ssh() {
+	title "SSH"
+	local wanted user got offered
+	wanted="allowusers $ADMIN_USER
+authenticationmethods publickey
+kbdinteractiveauthentication no
+passwordauthentication no
+permitrootlogin no
+pubkeyauthentication yes"
+	# Both accounts: a Match block can reopen for one what the general part closes.
+	for user in root "$ADMIN_USER"; do
+		got=$(sshd -T -C "user=$user,host=$RESCUE_IP,addr=$RESCUE_IP" 2>&1 |
+			grep -E "^($(cut -d' ' -f1 <<<"$wanted" | paste -sd'|')) |rror|issing" | sort)
+		if [ "$got" = "$wanted" ]; then
+			ok "sshd settings for $user: keys only, $ADMIN_USER only"
+		else
+			broken "sshd settings for $user: $(comm -13 <(echo "$wanted") <(echo "$got") | paste -sd';')"
+		fi
+	done
+	# The running daemon can still hold older settings than its files.
+	offered=$(ssh -F /dev/null -o BatchMode=yes -o ConnectTimeout=5 -o PreferredAuthentications=none \
+		-o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null root@127.0.0.1 true 2>&1 | tail -n 1)
+	case "$offered" in
+	*"Permission denied (publickey)."*) ok "The running sshd accepts keys only" ;;
+	*) broken "The running sshd answers: $offered" ;;
+	esac
+}
+
+check_accounts() {
+	title "Accounts"
+	local user open=()
+	if grep -qE '^ +\(ALL( : ALL)?\) ALL$' <<<"$(sudo -l -U "$ADMIN_USER")"; then
+		ok "$ADMIN_USER can use sudo"
+	else
+		broken "$ADMIN_USER cannot use sudo"
+	fi
+	while IFS=: read -r user _; do
+		if grep -qE 'NOPASSWD|!authenticate' <<<"$(sudo -l -U "$user" 2>/dev/null)"; then open+=("$user"); fi
+	done < <(getent passwd)
+	if [ ${#open[@]} = 0 ]; then
+		ok "sudo asks every account for a password"
+	else
+		broken "sudo without a password for: ${open[*]}"
+	fi
+	if [ "$(passwd -S "$ADMIN_USER" | cut -d' ' -f2)" = P ]; then
+		ok "$ADMIN_USER has a password"
+	else
+		broken "$ADMIN_USER has no password: sudo is unusable"
+	fi
+}
+
+check_firewall() {
+	title "Firewall"
+	local wanted got ports
+	wanted=$(sort <<-RULES
+		chain filter prerouting -150 drop
+		ct state established accept
+		ct state related accept
+		iifname br-* accept
+		iifname docker0 accept
+		iifname lo accept
+		iifname tailscale0 accept
+		ip saddr $RESCUE_IP tcp dport 22 accept
+		meta l4proto icmp accept
+		meta l4proto ipv6-icmp accept
+		udp dport 546 accept
+		udp dport 68 accept
+	RULES
+	)
+	# One line per accepted value, so that the way the rules are grouped does not matter.
+	# shellcheck disable=SC2016
+	got=$(nft -j list table inet t3_cloud 2>/dev/null | jq -r '
+		def name: if .meta.key == "l4proto" then "meta l4proto" elif .meta then .meta.key
+			elif .payload then "\(.payload.protocol) \(.payload.field)" elif .ct then "ct \(.ct.key)" else tostring end;
+		def values: if type == "object" and has("set") then .set[] elif type == "array" then .[] else . end;
+		.nftables[]
+		| (.table | select(.flags) | "table \(.flags)"),
+			(.chain // empty | "chain \(.type) \(.hook) \(.prio) \(.policy)"),
+			(.rule // empty | .expr
+				| ([.[].match | select(.)] | sort_by(.left | name)) as $matches
+				| (map(select((has("match") or has("counter")) | not) | keys[]) | join(" ")) as $verdict
+				| reduce $matches[] as $m ([""]; [.[] as $done | $m.right | values
+					| "\($done)\($m.left | name) \(if $m.op == "==" or $m.op == "in" then "" else $m.op + " " end)\(.) "])
+				| .[] + $verdict)' | sort)
+	if [ "$got" = "$wanted" ]; then
+		ok "Rules loaded, IPv4 and IPv6: all refused except Tailscale, and SSH from $RESCUE_IP"
+	elif [ -z "$got" ]; then
+		broken "Firewall not loaded: the table inet t3_cloud is missing"
+	else
+		broken "Firewall rules: missing [$(comm -23 <(echo "$wanted") <(echo "$got") | paste -sd';')], unexpected [$(comm -13 <(echo "$wanted") <(echo "$got") | paste -sd';')]"
+	fi
+	if systemctl -q is-enabled t3-firewall.service 2>/dev/null; then
+		ok "Firewall loaded at every boot"
+	else
+		broken "The firewall will not load at the next boot (t3-firewall.service is not enabled)"
+	fi
+	ports=$(ss -Hltunp | awk '$5 !~ /^(127\.|\[::1\]|\[?fe80:|\[?fd7a:115c:a1e0:|100\.(6[4-9]|[7-9][0-9]|1[01][0-9]|12[0-7])\.)/ {
+		n = split($5, part, ":"); split($7, process, "\""); print $1 " " part[n] (process[2] ? " (" process[2] ")" : "") }' |
+		sort -u | paste -sd, | sed 's/,/, /g')
+	info "Ports listening behind the firewall: ${ports:-none}"
+}
+
+check_network() {
+	title "Private network"
+	local status running='' problems=()
+	status=$(timeout 10 tailscale status --json 2>/dev/null)
+	if ! systemctl -q is-active tailscaled; then
+		broken "The tailscaled service is stopped"
+	elif [ "$(jq -r .BackendState <<<"$status")" != Running ]; then
+		todo "Tailscale is not connected: run ./t3-cloud again with an auth key"
+	else
+		running=1
+		jq -e --arg tag "$TAILSCALE_TAG" '.Self.Tags // [] | index($tag)' <<<"$status" >/dev/null || problems+=("tag $TAILSCALE_TAG missing")
+		[ "$(jq -r .Self.DNSName <<<"$status")" = "$SERVER_NAME.$TAILNET." ] || problems+=("name $(jq -r .Self.DNSName <<<"$status")")
+		[ "$(tailscale debug prefs | jq .RunSSH)" = true ] || problems+=("Tailscale SSH off")
+		if [ ${#problems[@]} = 0 ]; then
+			ok "Tailscale connected: $SERVER_NAME.$TAILNET, $TAILSCALE_TAG, SSH on"
+		else
+			broken "Tailscale connected, but: $(printf '%s; ' "${problems[@]}" | sed 's/; $//')"
+		fi
+	fi
+	if [ -n "${FORGE_HOST:-}" ]; then
+		if curl -s -o /dev/null -m 10 "https://$FORGE_HOST/"; then
+			ok "Forge reachable: $FORGE_HOST"
+		elif [ -z "$running" ]; then
+			todo "Forge unreachable until Tailscale is connected"
+		else
+			broken "Forge unreachable: https://$FORGE_HOST"
+		fi
+	fi
+}
+
+# Usage: check_timer LABEL NAME [systemctl options]
+check_timer() {
+	local label=$1 name=$2 result
+	shift 2
+	if ! systemctl "$@" -q is-active "$name.timer" 2>/dev/null; then
+		broken "$label: $name.timer is stopped"
+		return
+	fi
+	result=$(systemctl "$@" show -p Result --value "$name.service")
+	if [ "$result" = success ]; then
+		ok "$label: timer active, last run without error"
+	elif [ "$name" = claude-code-setup ] && [ ! -e "$library/skills/.git" ]; then
+		todo "$label: fails until the skills library is restored"
+	else
+		broken "$label: the last run of $name.service failed ($result)"
+	fi
+}
+
+check_upkeep() {
+	title "Upkeep"
+	local lists='' upgrade='' reboot='' report host refused=()
+	eval "$(apt-config shell lists APT::Periodic::Update-Package-Lists \
+		upgrade APT::Periodic::Unattended-Upgrade reboot Unattended-Upgrade::Automatic-Reboot)"
+	if [ "${lists:-0}" != 0 ] && [ "${upgrade:-0}" != 0 ] && [ "${reboot:-false}" = false ]; then
+		ok "Automatic updates on, without a forced reboot"
+	else
+		broken "Automatic updates: lists=${lists:-0}, install=${upgrade:-0}, reboot=${reboot:-false}"
+	fi
+	if report=$(discard "/var /run" timeout 120 sh -c 'apt-cache policy && unattended-upgrade --dry-run --debug' 2>&1) &&
+		grep -q '^Allowed origins are' <<<"$report"; then
+		for host in download.docker.com pkgs.tailscale.com cli.github.com mise.jdx.dev; do
+			if ! grep -qF "https://$host/" <<<"$report"; then
+				refused+=("$host (repository missing)")
+			elif grep -qE "^Marking not allowed .* site='$host'" <<<"$report"; then
+				refused+=("$host")
+			fi
+		done
+		if ! grep -qE '[ ,]a=[a-z]+-security,' <<<"$report" || grep -qE '^Marking not allowed .* a=[a-z]+-security,' <<<"$report"; then
+			refused+=("security of the distribution")
+		fi
+		if [ ${#refused[@]} = 0 ]; then
+			ok "Automatic updates cover security, Docker, Tailscale, GitHub CLI and mise"
+		else
+			broken "Automatic updates do not cover: $(printf '%s, ' "${refused[@]}" | sed 's/, $//')"
+		fi
+	else
+		broken "Dry run of the automatic updates failed: $(tail -n 1 <<<"$report")"
+	fi
+	check_timer "Package lists" apt-daily
+	check_timer "Update installation" apt-daily-upgrade
+	check_timer "Nightly reboot check" t3-reboot
+	if [ -n "$(swapon --show --noheadings)" ]; then ok "Swap on"; else broken_on_host "No swap"; fi
+	if [ "$(timedatectl show -p NTP --value)$(timedatectl show -p NTPSynchronized --value)" = yesyes ]; then
+		ok "Clock synchronised"
+	else
+		broken_on_host "Clock not synchronised"
+	fi
+}
+
+check_tools() {
+	title "Tools"
+	local docker tool version
+	if docker=$(docker info --format '{{.LiveRestoreEnabled}} {{.LoggingDriver}} {{.ServerVersion}}' 2>&1); then
+		case "$docker" in
+		"true local "*) ok "Docker ${docker##* } running, with its settings" ;;
+		*) broken "Docker has not loaded /etc/docker/daemon.json (live-restore, log driver: $docker)" ;;
+		esac
+	else
+		broken "Docker does not answer: $(tail -n 1 <<<"$docker")"
+	fi
+	if bare 'docker ps' >/dev/null 2>&1; then
+		ok "$ADMIN_USER uses Docker without sudo"
+	else
+		broken "$ADMIN_USER cannot use Docker without sudo"
+	fi
+	for tool in claude codex agy node npx gh mise skills-manager-cli "docker compose" "docker buildx" git rg fd jq; do
+		case "$tool" in docker*) version="$tool version" ;; *) version="$tool --version" ;; esac
+		if version=$(bare "$version" 2>&1) && [ -n "$version" ]; then
+			ok "$tool: $(head -n 1 <<<"$version")"
+		else
+			broken "$tool does not start outside a login shell: $(tail -n 1 <<<"$version")"
+		fi
+	done
+}
+
+# Usage: check_login NAME COMMAND
+check_login() {
+	if as_admin "timeout 30 $2" </dev/null >/dev/null 2>&1; then
+		ok "$1: logged in"
+	else
+		todo "$1: not logged in, run ./t3-cloud again"
+	fi
+}
+
+check_logins() {
+	title "Logins"
+	local reply
+	check_login "GitHub" "gh auth status --hostname github.com"
+	if [ -n "${FORGE_HOST:-}" ]; then
+		check_login "Forge, gh command" "gh auth status --hostname $FORGE_HOST"
+		# GitHub-compatible servers greet the key, some of them with exit code 1.
+		if reply=$(as_admin "timeout 30 ssh -T -o BatchMode=yes -o ConnectTimeout=10 git@$FORGE_HOST" </dev/null 2>&1) ||
+			grep -q 'successfully authenticated' <<<"$reply"; then
+			ok "Forge, SSH key: accepted"
+		else
+			todo "Forge, SSH key: not accepted yet ($(tail -n 1 <<<"$reply" | tr -d '\r'))"
+		fi
+	fi
+	check_login "Claude Code" "claude auth status"
+	check_login "Codex" "codex login status"
+	check_login "Antigravity" "agy login --status"
+}
+
+check_git() {
+	title "Git"
+	local key=$home/.ssh/id_ed25519 wrong=() name wanted got
+	# shellcheck disable=SC2016
+	if bare '[ "$(ssh-keygen -y -P "" -f ~/.ssh/id_ed25519 | cut -d" " -f1,2)" = "$(cut -d" " -f1,2 ~/.ssh/id_ed25519.pub)" ]' 2>/dev/null; then
+		ok "SSH key of the server usable without a passphrase"
+	else
+		broken "SSH key of the server missing or unusable: $key"
+	fi
+	while IFS='|' read -r name wanted; do
+		got=$(bare "git config --global --get $name")
+		[ "$got" = "$wanted" ] || wrong+=("$name=${got:-empty}")
+	done <<-VALUES
+		user.name|$GIT_NAME
+		user.email|$GIT_EMAIL
+		user.signingkey|$key.pub
+		gpg.format|ssh
+		commit.gpgsign|true
+		tag.gpgsign|true
+		init.defaultBranch|main
+	VALUES
+	# shellcheck disable=SC2016
+	bare 'grep -qF "$(cut -d" " -f1,2 ~/.ssh/id_ed25519.pub)" "$(git config --global --type=path --get gpg.ssh.allowedSignersFile)"' 2>/dev/null ||
+		wrong+=("key missing from gpg.ssh.allowedSignersFile")
+	if [ ${#wrong[@]} = 0 ]; then
+		ok "Commit identity and signing set"
+	else
+		broken "Git settings: $(printf '%s; ' "${wrong[@]}" | sed 's/; $//')"
+	fi
+}
+
+skills_manager() {
+	discard "$library" timeout 60 runuser -u "$ADMIN_USER" -- env -i HOME="$home" PATH=/usr/local/bin:/usr/bin:/bin \
+		skills-manager-cli --json "$@" 2>&1
+}
+
+check_agents() {
+	title "Agent configuration"
+	local preset agents status late unreadable
+	if [ "$(loginctl show-user "$ADMIN_USER" -p Linger --value 2>/dev/null)" = yes ]; then
+		ok "Services of $ADMIN_USER run without an open session"
+	else
+		broken "Services of $ADMIN_USER stop with the session (linger off)"
+	fi
+	check_timer "Daily configuration update" claude-code-setup --user "--machine=$ADMIN_USER@.host"
+	# Not the folder alone: the daily timer creates an empty library before the owner has logged in to GitHub.
+	if [ ! -e "$library/skills/.git" ]; then
+		todo "Skills: library not restored yet, log in to GitHub, then run ./t3-cloud again"
+		return
+	fi
+	agents=$(skills_manager agents list)
+	for preset in "Default" "VCS" "pstack" "UI/UX ProMax"; do
+		status=$(skills_manager presets status "$preset")
+		if ! late=$(jq -r '.agents as $all | ["claude_code", "codex", "antigravity"][] as $key
+			| first(($all[] | select(.key == $key)), {}) | select(.status != "active")
+			| "\($key) \(.deployed // 0)/\(.total // "?")"' <<<"$status" 2>/dev/null); then
+			broken "Skills, preset $preset: $(jq -r '.message // .' <<<"$status" 2>/dev/null || echo "$status")"
+			continue
+		fi
+		if [ -n "$late" ]; then
+			broken "Skills, preset $preset: incomplete ($(paste -sd, <<<"$late"))"
+			continue
+		fi
+		# shellcheck disable=SC2016
+		unreadable=$(skills_manager skills list --preset "$preset" | jq -r --argjson agents "$agents" '
+			.[] | (.path | sub(".*/"; "")) as $skill
+			| $agents | [.. | objects | select(.key? | IN("claude_code", "codex", "antigravity"))][]
+			| "\(.skills_dir)/\($skill)/SKILL.md"' |
+			runuser -u "$ADMIN_USER" -- sh -c 'while read -r file; do [ -r "$file" ] && [ -s "$file" ] || echo "$file"; done')
+		if [ -z "$unreadable" ]; then
+			ok "Skills, preset $preset: $(jq .preset.skill_count <<<"$status") deployed for the three agents"
+		else
+			broken "Skills, preset $preset: unreadable on disk: $(paste -sd' ' <<<"$unreadable")"
+		fi
+	done
+}
+
+compose() {
+	docker compose -p t3c-verify -f - "$@" <<-'YAML'
+		services:
+		  web:
+		    image: busybox:stable
+		    command: httpd -f -p 80
+		    ports: ["80"]
+	YAML
+}
+
+# shellcheck disable=SC2329 # Called by the trap.
+clean_active() {
+	ip link del t3c-verify 2>/dev/null
+	ip netns del t3c-verify 2>/dev/null
+	compose down -t 0 >/dev/null 2>&1
+	[ -n "$had_image" ] || docker image rm busybox:stable >/dev/null 2>&1
+}
+
+# Usage: attack LABEL HOST_ADDRESS PEER_ADDRESS PORT
+attack() {
+	local code port
+	# Both prove that a refusal comes from the firewall, not from a dead container or a dead link.
+	if ! curl -s -o /dev/null -m 5 --retry 5 --retry-connrefused "http://$2:$4/"; then
+		broken "$1: the test container does not answer the server itself"
+		return
+	fi
+	for port in "$4" 22; do
+		ip netns exec t3c-verify curl -s -o /dev/null -m 3 "http://$2:$port/"
+		code=$?
+		if ! grep -q lladdr <<<"$(ip neigh show to "$3" dev t3c-verify)"; then
+			broken "$1: the test attacker does not reach the server, nothing is proven"
+		elif [ "$code" = 28 ]; then
+			ok "$1: port $port refused from the Internet"
+		else
+			broken "$1: port $port REACHABLE from the Internet"
+		fi
+	done
+}
+
+active_tests() {
+	title "Active tests"
+	local log port
+	# shellcheck disable=SC2016
+	if log=$(as_admin 'd=$(mktemp -d) && trap "rm -rf $d" EXIT && cd "$d" && git init -q &&
+		git commit -q --allow-empty -m test && git verify-commit HEAD' </dev/null 2>&1); then
+		ok "Test commit signed and verified"
+	else
+		broken "Test commit: $(tail -n 1 <<<"$log")"
+	fi
+	had_image=$(docker image ls -q busybox:stable 2>/dev/null)
+	trap clean_active EXIT
+	if ! log=$(compose up -d 2>&1); then
+		broken "Docker Compose cannot start a container: $(tail -n 1 <<<"$log")"
+		return
+	fi
+	ok "Docker Compose starts a container"
+	port=$(compose port web 80 | sed 's/.*://')
+	ip netns add t3c-verify &&
+		ip link add t3c-verify type veth peer name eth0 netns t3c-verify &&
+		ip addr add 192.0.2.1/30 dev t3c-verify && ip link set t3c-verify up &&
+		ip -n t3c-verify addr add 192.0.2.2/30 dev eth0 && ip -n t3c-verify link set eth0 up
+	attack "IPv4" 192.0.2.1 192.0.2.2 "$port"
+	if ip -6 addr add 2001:db8:7:3::1/64 dev t3c-verify nodad 2>/dev/null; then
+		ip -n t3c-verify -6 addr add 2001:db8:7:3::2/64 dev eth0 nodad
+		attack "IPv6" "[2001:db8:7:3::1]" 2001:db8:7:3::2 "$port"
+	else
+		info "IPv6 is off on this server: nothing to test"
+	fi
+}
+
+check_ssh
+check_accounts
+check_firewall
+check_network
+check_upkeep
+check_tools
+check_logins
+check_git
+check_agents
+if [ "${1:-}" = --commit-test ]; then active_tests; fi
+
+title "To check from another machine"
+info "From $RESCUE_IP: port 22 open on $SERVER_ADDRESS, ports 80, 443, 2375, 3000, 3773 and 8080 closed (./t3-cloud does it)"
+info "From a phone on 4G, without Tailscale: port 22 of $SERVER_ADDRESS closed"
+exit "$failed"
