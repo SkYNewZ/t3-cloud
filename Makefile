@@ -2,7 +2,7 @@ SHELL := bash
 DISTROS ?= debian:13 ubuntu:24.04 ubuntu:26.04
 SCRIPTS := t3-cloud install verify $(wildcard lib/*.sh .claude/hooks/*.sh files/*.sh)
 
-.PHONY: verify check test integration fmt
+.PHONY: verify check integration fmt
 
 verify: check integration
 
@@ -12,9 +12,6 @@ check:
 	uv run --locked ty check
 	uv run --locked shfmt -d $(SCRIPTS)
 	uv run --locked shellcheck -x $(SCRIPTS)
-	uv run --locked pytest -q
-
-test:
 	uv run --locked pytest -q
 
 # Installs on throwaway systemd containers, one per distribution, in parallel.
