@@ -198,6 +198,8 @@ sys.exit(not (prefs["RunSSH"] and prefs["Hostname"] == sys.argv[1]))' "$SERVER_N
 		fi
 		rm -f "$AUTH_KEY"
 		bad "Tailscale refused (message above)."
+		# After a refusal, tailscaled ignores the next key until it restarts.
+		systemctl restart tailscaled
 	done
 }
 
