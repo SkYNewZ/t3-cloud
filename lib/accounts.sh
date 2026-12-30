@@ -8,9 +8,10 @@ admin_terminal() { runuser -l "$ADMIN_USER" --pty -c "$1"; }
 admin_can() { as_admin "$1" >/dev/null 2>&1 </dev/null; }
 
 # ssh exits with 255 on its own errors, a refused key included. Any other code comes from the forge, after the key.
+# `true`: a forge that only serves Git refuses a shell, and ssh exits with 255 for that too.
 forge_ssh() {
 	local code=0
-	as_admin "ssh -T -o BatchMode=yes -o ConnectTimeout=10 -o StrictHostKeyChecking=accept-new git@$FORGE_HOST" 2>&1 </dev/null || code=$?
+	as_admin "ssh -T -o BatchMode=yes -o ConnectTimeout=10 -o StrictHostKeyChecking=accept-new git@$FORGE_HOST true" 2>&1 </dev/null || code=$?
 	[ "$code" -ne 255 ]
 }
 
