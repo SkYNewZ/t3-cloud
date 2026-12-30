@@ -281,17 +281,16 @@ check_login() {
 
 check_logins() {
 	title "Logins"
-	local reply
+	local reply code=0
 	check_login "GitHub" "gh auth status --hostname github.com"
 	if [ -n "${FORGE_HOST:-}" ]; then
 		check_login "Forge, gh command" "gh auth status --hostname $FORGE_HOST"
-		# GitHub-compatible servers greet the key, some of them with exit code 1.
-		if reply=$(as_admin "timeout 30 ssh -T -o BatchMode=yes -o ConnectTimeout=10 git@$FORGE_HOST" </dev/null 2>&1) ||
-			grep -q 'successfully authenticated' <<<"$reply"; then
-			ok "Forge, SSH key: accepted"
-		else
-			todo "Forge, SSH key: not accepted yet ($(tail -n 1 <<<"$reply" | tr -d '\r'))"
-		fi
+		# As forge_ssh in lib/accounts.sh: 255 is a refused key. 124 is the timeout.
+		reply=$(as_admin "timeout 30 ssh -T -o BatchMode=yes -o ConnectTimeout=10 git@$FORGE_HOST true" </dev/null 2>&1) || code=$?
+		case $code in
+		124 | 255) todo "Forge, SSH key: not accepted yet ($(tail -n 1 <<<"$reply" | tr -d '\r'))" ;;
+		*) ok "Forge, SSH key: accepted" ;;
+		esac
 	fi
 	check_login "Claude Code" "claude auth status"
 	check_login "Codex" "codex login status"
