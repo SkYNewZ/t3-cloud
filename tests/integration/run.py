@@ -480,6 +480,7 @@ def main() -> int:
         pool.shutdown(cancel_futures=True)
         for agent in agents:
             agent.terminate()
+            agent.wait()  # It deletes its socket on the way out, which would race with rmtree.
         if passed:
             shutil.rmtree(root)
         else:
