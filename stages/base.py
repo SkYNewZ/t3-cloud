@@ -86,6 +86,8 @@ ensure(
         "update-locale LANG=en_US.UTF-8",
     ],
 )
+# A Mac terminal sends LC_CTYPE=UTF-8, a name Linux lacks. A profile script would run after bash has already complained.
+files.link(name="Locale name sent by a Mac", path="/usr/lib/locale/UTF-8", target="C.utf8")
 
 if not CONTAINER:
     systemd.service(name="Time synchronisation", service="systemd-timesyncd", running=True, enabled=True)
