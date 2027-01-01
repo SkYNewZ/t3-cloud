@@ -5,13 +5,15 @@ from pyinfra.operations import apt, files, server, systemd
 
 from stages.common import ADMIN, CODENAME, DISTRO, HOME, is_true
 
-# Sorts before the provider's files: their NOPASSWD still works until `lock`, for a run resumed from their account.
+# No password: agents install what they miss, and the docker group already makes this account root.
 files.put(
-    name="sudo asks for a password",
-    src=StringIO("%sudo ALL=(ALL:ALL) ALL\n"),
-    dest="/etc/sudoers.d/00-t3-cloud",
+    name="sudo without a password for the admin",
+    src=StringIO(f"{ADMIN} ALL=(ALL:ALL) NOPASSWD: ALL\n"),
+    # sudo applies the last rule that matches: a provider's file must not come after this one.
+    dest="/etc/sudoers.d/zz-t3-cloud",
     mode="440",
 )
+files.file(name="Former sudo rule", path="/etc/sudoers.d/00-t3-cloud", present=False)
 server.user(  # noqa: S604 (the login shell of the account, not a command)
     name="Admin account",
     user=ADMIN,

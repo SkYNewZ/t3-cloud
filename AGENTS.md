@@ -30,7 +30,8 @@ preflight → uv → `base` → `access` → admin password → Tailscale → ha
 ## Invariants
 
 - Nothing restricts access before the Mac has opened a new connection as the admin. The firewall is enabled at boot only after a second one, through it: until then a reboot opens the server again.
-- The admin has a password before `lock`, which removes every sudo rule without one.
+- The admin uses sudo without a password, and is the only account that does: `lock` removes every other such rule. It still has a password before `lock`, for the console of the provider.
+- `files/AGENTS.md` is the note the agents read on the server. Keep it true when a stage changes what it says.
 - The firewall filters before Docker's DNAT, in a table of its own. Never `flush ruleset`: it would remove Docker's rules.
 - A run can be cut at any line. Decide on the real state, never on "the previous step did it" (`ensure` in `stages/common.py`).
 - A second run proposes no change. pyinfra lists an operation with `_if` as possible, not as sure: `install` does not ask about it, so a file edited by hand must be handled by an operation without `_if`.

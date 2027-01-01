@@ -11,7 +11,9 @@ BACKUPS = "/var/backups/t3-cloud"
 
 
 if not is_true(f"passwd -S {ADMIN} | grep -q '^{ADMIN} P '"):
-    raise DeployError(f"{ADMIN} has no password: without it nobody could use sudo after this stage")
+    raise DeployError(
+        f"{ADMIN} has no password: without it the console of the provider would be useless after this stage"
+    )
 
 # What the running sshd has read: a cut run loses `did_change`, and the clock of a new server can step back.
 LOADED = "/var/lib/t3-cloud/sshd-loaded"
@@ -89,13 +91,15 @@ ensure(
     commands=["nft -f /etc/t3-firewall.nft"],
 )
 
+# The rule of the admin, written by `access`, is the only one that stays.
+OWN = "--exclude=zz-t3-cloud"
 OPEN = r"^[[:space:]]*(#[0-9]|[^#[:space:]]).*(NOPASSWD|!authenticate)"
 ensure(
-    name="sudo: no rule without a password",
-    state=f"! grep -rqE '{OPEN}' /etc/sudoers /etc/sudoers.d",
+    name="sudo: no other rule without a password",
+    state=f"! grep -rqE {OWN} '{OPEN}' /etc/sudoers /etc/sudoers.d",
     commands=[
         f"mkdir -p -m 700 {BACKUPS} && mkdir -p {BACKUPS}/sudoers",
-        f"grep -rlE '{OPEN}' /etc/sudoers.d | xargs -r -d '\\n' mv --backup=numbered -t {BACKUPS}/sudoers",
+        f"grep -rlE {OWN} '{OPEN}' /etc/sudoers.d | xargs -r -d '\\n' mv --backup=numbered -t {BACKUPS}/sudoers",
         f"if grep -qE '{OPEN}' /etc/sudoers; then cp --backup=numbered /etc/sudoers {BACKUPS}/sudoers/ && "
         "sed 's/NOPASSWD:/PASSWD:/g; s/!authenticate/authenticate/g' /etc/sudoers >/etc/sudoers.t3-cloud && "
         "visudo -cf /etc/sudoers.t3-cloud && chmod 440 /etc/sudoers.t3-cloud && "

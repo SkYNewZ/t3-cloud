@@ -1,10 +1,12 @@
 """Agents, Git identity and agent configuration, in the admin account."""
 
+import json
 import os
+from io import StringIO
 
 from pyinfra.operations import files, git, server
 
-from stages.common import ADMIN, HOME, is_true
+from stages.common import ADMIN, FILES, HOME, is_true
 
 GIT_EMAIL = os.environ["GIT_EMAIL"]
 SERVER_NAME = os.environ["SERVER_NAME"]
@@ -86,6 +88,25 @@ as_admin(
 # setup.sh skips an agent whose folder does not exist, and Skills Manager looks for antigravity-cli.
 for folder in (".codex", ".gemini/antigravity-cli"):
     files.directory(name=f"~/{folder}", path=f"{HOME}/{folder}", _su_user=ADMIN, _use_su_login=True)
+# Files of their own: the usual ones belong to the agent configuration, or to the owner (~/.gemini/GEMINI.md).
+NOTE = (FILES / "AGENTS.md").read_text()
+PLUGIN = f"{HOME}/.gemini/config/plugins/t3-cloud"
+files.directory(name="Antigravity plugin", path=f"{PLUGIN}/rules", _su_user=ADMIN, _use_su_login=True)
+for agent, path, content, owner in (
+    ("Claude Code", "/etc/claude-code/CLAUDE.md", NOTE, "root"),
+    # Codex reads no such file for the whole machine. A JSON string is also a TOML string.
+    ("Codex", "/etc/codex/config.toml", f"developer_instructions = {json.dumps(NOTE, ensure_ascii=False)}\n", "root"),
+    ("Antigravity", f"{PLUGIN}/rules/AGENTS.md", NOTE, ADMIN),
+    ("Antigravity (plugin)", f"{PLUGIN}/plugin.json", '{"name": "t3-cloud"}\n', ADMIN),
+):
+    files.put(
+        name=f"Note about this machine for {agent}",
+        src=StringIO(content),
+        dest=path,
+        user=owner,
+        group=owner,
+        mode="644",
+    )
 git.repo(
     name="Agent configuration repository",
     src=os.environ["HARNESS_REPO"],

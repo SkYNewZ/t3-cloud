@@ -7,6 +7,10 @@ signed commits, your agent configuration and your skills.
 From the Internet, only port 22 answers, and only to one address: yours. Published Docker ports are refused too, in
 IPv4 and IPv6. Everything else goes through Tailscale.
 
+Agents have full control of the server: the admin account uses `sudo` without a password, so that they install what they
+miss. Keep nothing there that they must not read or break. [`files/AGENTS.md`](files/AGENTS.md) is the note that tells
+them where they run; each run copies it for Claude Code, Codex and Antigravity.
+
 ## Use
 
 ```bash
@@ -42,7 +46,7 @@ is on it: it refuses to start from anywhere else, because the firewall would cut
 
 | Question | If you press Enter |
 |---|---|
-| The password of the admin account, twice. `sudo` asks for it afterwards | Asked again: it is required |
+| The password of the admin account, twice. Only for the console of your provider: `sudo` does not ask for it | Asked again: it is required |
 | A Tailscale auth key: one-off, not ephemeral, pre-approved, with your tag | Later |
 | To add the server's SSH key to your forge, for access and for signing | Checks that the key works |
 | To log in to GitHub, the forge, Claude Code, Codex and Antigravity | Starts the login. `s`: later |

@@ -78,23 +78,25 @@ pubkeyauthentication yes"
 check_accounts() {
 	title "Accounts"
 	local user open=()
-	if grep -qE '^ +\(ALL( : ALL)?\) ALL$' <<<"$(sudo -l -U "$ADMIN_USER")"; then
-		ok "$ADMIN_USER can use sudo"
+	# -k: a password typed a minute ago must not hide a missing rule.
+	if bare 'sudo -k -n true' 2>/dev/null; then
+		ok "$ADMIN_USER uses sudo without a password"
 	else
-		broken "$ADMIN_USER cannot use sudo"
+		broken "$ADMIN_USER cannot use sudo without a password"
 	fi
 	while IFS=: read -r user _; do
+		[ "$user" != "$ADMIN_USER" ] || continue
 		if grep -qE 'NOPASSWD|!authenticate' <<<"$(sudo -l -U "$user" 2>/dev/null)"; then open+=("$user"); fi
 	done < <(getent passwd)
 	if [ ${#open[@]} = 0 ]; then
-		ok "sudo asks every account for a password"
+		ok "sudo asks every other account for a password"
 	else
 		broken "sudo without a password for: ${open[*]}"
 	fi
 	if [ "$(passwd -S "$ADMIN_USER" | cut -d' ' -f2)" = P ]; then
 		ok "$ADMIN_USER has a password"
 	else
-		broken "$ADMIN_USER has no password: sudo is unusable"
+		broken "$ADMIN_USER has no password: the console of the provider is unusable"
 	fi
 }
 
@@ -237,6 +239,11 @@ check_upkeep() {
 	else
 		broken_on_host "No swap"
 	fi
+	if [ "$(findmnt -no FSTYPE /tmp)" = tmpfs ]; then
+		todo "/tmp is in memory: restart the server to move it to the disk, unless /etc/fstab asks for it"
+	else
+		ok "/tmp is on the disk"
+	fi
 	if [ "$(timedatectl show -p NTP --value)$(timedatectl show -p NTPSynchronized --value)" = yesyes ]; then
 		ok "Clock synchronised"
 	else
@@ -341,6 +348,12 @@ check_agents() {
 		broken "Services of $ADMIN_USER stop with the session (linger off)"
 	fi
 	check_timer "Daily configuration update" claude-code-setup --user "--machine=$ADMIN_USER@.host"
+	if [ "$(bare "cat /etc/claude-code/CLAUDE.md /etc/codex/config.toml $home/.gemini/config/plugins/t3-cloud/rules/AGENTS.md" 2>/dev/null |
+		grep -c 'set up by t3-cloud')" = 3 ]; then
+		ok "The three agents have the note about this machine"
+	else
+		broken "The note about this machine is missing for an agent"
+	fi
 	# Not the folder alone: the daily timer creates an empty library before the owner has logged in to GitHub.
 	if [ ! -e "$library/skills/.git" ]; then
 		todo "Skills: library not restored yet, log in to GitHub, then run ./t3-cloud again"
