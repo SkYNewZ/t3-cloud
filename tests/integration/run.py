@@ -384,6 +384,7 @@ class Server:
         self.check("Resumed to the end", run.code == 0, f"code {run.code}, {problems(run)}")
         if run.code not in (0, 76):  # 76: installed, but `verify` found a problem.
             raise Stop
+        self.check(f"{ADMIN} uses sudo without a password", self.ssh(ADMIN, "sudo -n true").returncode == 0)
         self.check("A Docker port is published", self.publish())
         self.exposure("installed")
 
@@ -441,6 +442,9 @@ class Server:
         self.exposure("dockerd restarted")
         docker("restart", self.name)
         self.booted()
+        self.check(
+            "Temporary files are on the disk after the restart", "tmpfs" not in self.sh("findmnt -no FSTYPE -T /tmp")
+        )
         self.check("The published port is back after the restart", self.publish())
         self.exposure("server restarted")
 

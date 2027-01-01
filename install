@@ -139,7 +139,7 @@ for op in json.load(sys.stdin)["plan"]:
 admin_password() {
 	local first second
 	[ "$(passwd -S "$ADMIN_USER" | cut -d' ' -f2)" != P ] || return 0
-	title "Password of $ADMIN_USER (asked by sudo)"
+	title "Password of $ADMIN_USER (for the console of the provider: sudo does not ask for it)"
 	while :; do
 		IFS= read -rsp "  Password: " first || die "No password typed."
 		echo

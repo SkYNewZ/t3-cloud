@@ -127,12 +127,19 @@ if not CONTAINER:
         ],
     )
     files.put(
-        name="Swappiness file",
-        src=StringIO("vm.swappiness = 10\n"),
+        name="Kernel settings",
+        src=StringIO("vm.swappiness = 10\nfs.inotify.max_user_instances = 1024\n"),
         dest="/etc/sysctl.d/60-t3-cloud.conf",
         mode="644",
     )
     server.sysctl(name="Swappiness", key="vm.swappiness", value=10)
+    # Every development server and agent takes several, and the default is 128 for the whole account.
+    server.sysctl(name="File watchers", key="fs.inotify.max_user_instances", value=1024)
+
+# Debian 13 and Ubuntu 26.04 keep /tmp in memory, which the agents need. Masked, it is on the disk from the next boot.
+# Not when /etc/fstab mounts it: the mask would win over that line, and a boot that misses a mount can stop there.
+if not is_true("findmnt --fstab /tmp"):
+    files.link(name="Temporary files on the disk", path="/etc/systemd/system/tmp.mount", target="/dev/null", force=True)
 
 files.put(
     name="Journal size",
